@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include <cstdint>
+#include <queue>
 
 Tokenizer::Tokenizer() : bos_id_(1), eos_id_(2), max_token_length_(0) {}
 
@@ -33,11 +34,18 @@ bool Tokenizer::load(const std::string& binary_path) {
     for (uint32_t i = 0; i < vocab_size; i++) {
         float score = 0.0f;
         int32_t len = 0;
-        file.read(reinterpret_cast<char*>(&score), sizeof(float));
-        file.read(reinterpret_cast<char*>(&len), sizeof(int32_t));
+        if (!file.read(reinterpret_cast<char*>(&score), sizeof(float)) ||
+            !file.read(reinterpret_cast<char*>(&len), sizeof(int32_t))) {
+            return false;
+        }
+        if (len < 0 || len > 65536) {
+            return false;
+        }
 
         std::string piece(len, '\0');
-        file.read(&piece[0], len);
+        if (len > 0 && !file.read(&piece[0], len)) {
+            return false;
+        }
 
         id_to_token_[i] = piece;
         id_to_score_[i] = score;
@@ -97,8 +105,9 @@ std::vector<int> Tokenizer::encode(const std::string& text, bool bos, bool eos) 
         tokens.push_back(bos_id_);
     }
 
-    std::string processed_text;
     std::string sp_space = "\xe2\x96\x81";
+    std::string processed_text;
+    processed_text.reserve(text.size() + 3);
     processed_text += sp_space;
     for (char c : text) {
         if (c == ' ') {
@@ -108,66 +117,123 @@ std::vector<int> Tokenizer::encode(const std::string& text, bool bos, bool eos) 
         }
     }
 
-    std::vector<int> char_tokens;
+    // Split into initial UTF-8 characters (matching SentencePiece BPE input) with byte fallback
+    std::vector<int> initial_tokens;
+    initial_tokens.reserve(processed_text.size());
+    int unk_id = 0;
+    auto unk_it = token_to_id_.find("<unk>");
+    if (unk_it != token_to_id_.end()) {
+        unk_id = unk_it->second;
+    }
+
     for (size_t i = 0; i < processed_text.size(); ) {
-        bool found = false;
-        for (size_t len = std::min(processed_text.size() - i, (size_t)8); len > 0; len--) {
-            std::string sub = processed_text.substr(i, len);
-            auto it = token_to_id_.find(sub);
-            if (it != token_to_id_.end()) {
-                char_tokens.push_back(it->second);
-                i += len;
-                found = true;
-                break;
-            }
+        uint8_t c0 = static_cast<uint8_t>(processed_text[i]);
+        size_t char_len = 1;
+        if ((c0 & 0x80) == 0) char_len = 1;
+        else if ((c0 & 0xE0) == 0xC0) char_len = 2;
+        else if ((c0 & 0xF0) == 0xE0) char_len = 3;
+        else if ((c0 & 0xF8) == 0xF0) char_len = 4;
+
+        if (i + char_len > processed_text.size()) {
+            char_len = 1;
         }
-        if (!found) {
-            uint8_t byte_val = static_cast<uint8_t>(processed_text[i]);
-            char byte_buf[16];
-            snprintf(byte_buf, sizeof(byte_buf), "<0x%02X>", byte_val);
-            auto it = token_to_id_.find(byte_buf);
-            if (it != token_to_id_.end()) {
-                char_tokens.push_back(it->second);
-            } else {
-                // Fallback to <unk> token (id 0) instead of silently dropping
-                auto unk_it = token_to_id_.find("<unk>");
-                if (unk_it != token_to_id_.end()) {
-                    char_tokens.push_back(unk_it->second);
-                } else {
-                    char_tokens.push_back(0);
-                }
+
+        std::string utf8_char = processed_text.substr(i, char_len);
+        auto it = token_to_id_.find(utf8_char);
+        if (it != token_to_id_.end()) {
+            initial_tokens.push_back(it->second);
+            i += char_len;
+        } else {
+            // Byte fallback (<0xXX>) for every byte in the codepoint
+            for (size_t b = 0; b < char_len; b++) {
+                uint8_t byte_val = static_cast<uint8_t>(processed_text[i + b]);
+                char byte_buf[16];
+                snprintf(byte_buf, sizeof(byte_buf), "<0x%02X>", byte_val);
+                auto bit = token_to_id_.find(byte_buf);
+                initial_tokens.push_back(bit != token_to_id_.end() ? bit->second : unk_id);
             }
-            i++;
+            i += char_len;
         }
     }
 
-    while (char_tokens.size() >= 2) {
-        float best_score = -1e9f;
-        int best_idx = -1;
-        int best_merged_id = -1;
+    // O(N log N) BPE merge using doubly-linked symbol array + max-heap
+    struct Symbol {
+        int id;
+        int prev;
+        int next;
+        bool active;
+    };
+    struct MergeCandidate {
+        float score;
+        int left;
+        int right;
+        int merged_id;
+        int left_id;
+        int right_id;
 
-        for (size_t i = 0; i < char_tokens.size() - 1; i++) {
-            std::string merged = id_to_token_[char_tokens[i]] + id_to_token_[char_tokens[i + 1]];
-            auto it = token_to_id_.find(merged);
-            if (it != token_to_id_.end()) {
-                float score = id_to_score_[it->second];
-                if (score > best_score) {
-                    best_score = score;
-                    best_idx = static_cast<int>(i);
-                    best_merged_id = it->second;
-                }
-            }
+        bool operator<(const MergeCandidate& other) const {
+            if (score != other.score) return score < other.score;
+            return left > other.left;  // Tie-break deterministically left-to-right
         }
+    };
 
-        if (best_idx == -1) {
-            break;
-        }
-
-        char_tokens[best_idx] = best_merged_id;
-        char_tokens.erase(char_tokens.begin() + best_idx + 1);
+    const int n = static_cast<int>(initial_tokens.size());
+    std::vector<Symbol> syms(n);
+    for (int idx = 0; idx < n; idx++) {
+        syms[idx] = {initial_tokens[idx], idx - 1, (idx + 1 < n) ? idx + 1 : -1, true};
     }
 
-    tokens.insert(tokens.end(), char_tokens.begin(), char_tokens.end());
+    std::priority_queue<MergeCandidate> pq;
+    std::string merged_buf;
+    auto try_push_pair = [&](int left) {
+        if (left < 0 || !syms[left].active) return;
+        int right = syms[left].next;
+        if (right < 0 || !syms[right].active) return;
+
+        const std::string& left_str = id_to_token_[syms[left].id];
+        const std::string& right_str = id_to_token_[syms[right].id];
+        merged_buf.clear();
+        merged_buf.reserve(left_str.size() + right_str.size());
+        merged_buf.append(left_str);
+        merged_buf.append(right_str);
+
+        auto it = token_to_id_.find(merged_buf);
+        if (it != token_to_id_.end()) {
+            pq.push({id_to_score_[it->second], left, right, it->second, syms[left].id, syms[right].id});
+        }
+    };
+
+    for (int idx = 0; idx + 1 < n; idx++) {
+        try_push_pair(idx);
+    }
+
+    while (!pq.empty()) {
+        MergeCandidate c = pq.top();
+        pq.pop();
+
+        if (!syms[c.left].active || !syms[c.right].active) continue;
+        if (syms[c.left].next != c.right) continue;
+        if (syms[c.left].id != c.left_id || syms[c.right].id != c.right_id) continue;
+
+        syms[c.left].id = c.merged_id;
+        syms[c.right].active = false;
+        int next_idx = syms[c.right].next;
+        syms[c.left].next = next_idx;
+        if (next_idx != -1) {
+            syms[next_idx].prev = c.left;
+        }
+
+        try_push_pair(syms[c.left].prev);
+        try_push_pair(c.left);
+    }
+
+    if (n > 0) {
+        for (int cur = 0; cur != -1; cur = syms[cur].next) {
+            if (syms[cur].active) {
+                tokens.push_back(syms[cur].id);
+            }
+        }
+    }
 
     if (eos) {
         tokens.push_back(eos_id_);
