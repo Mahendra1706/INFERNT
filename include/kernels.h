@@ -120,3 +120,22 @@ void launch_embedding_lookup_batch_fp16(__half* output, const __half* table,
 // Argmax Sampling
 void launch_argmax(int* out_token, const float* logits,
                    int vocab_size, cudaStream_t stream = nullptr);
+
+// Vectorized 128-bit FP16 Decode GEMV & Fused Projections (M = 1)
+void launch_gemv_fp16(const __half* x, const __half* w, __half* out,
+                      int N, int K, cudaStream_t stream = nullptr);
+
+void launch_gemv_fp16_to_fp32(const __half* x, const __half* w, float* out,
+                              int N, int K, cudaStream_t stream = nullptr);
+
+void launch_gemv_qkv_fp16(const __half* x,
+                          const __half* w_q, const __half* w_k, const __half* w_v,
+                          __half* q, __half* k, __half* v,
+                          int q_size, int kv_size, int K,
+                          cudaStream_t stream = nullptr);
+
+void launch_gemv_gate_up_silu_fp16(const __half* x,
+                                   const __half* w_gate, const __half* w_up,
+                                   __half* out, int inter_size, int hidden_size,
+                                   cudaStream_t stream = nullptr);
+

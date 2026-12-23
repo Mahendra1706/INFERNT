@@ -31,6 +31,7 @@ add_executable(infernt
     cuda/activation.cu
     cuda/embedding.cu
     cuda/sampling.cu
+    cuda/gemv.cu
     architectures/llama/llama_model.cpp
     architectures/llama/llama_layer.cpp
 )

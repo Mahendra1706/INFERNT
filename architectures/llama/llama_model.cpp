@@ -76,11 +76,10 @@ void LlamaArchitecture::forward_batch(const Tensor& input_embeddings,
         launch_rmsnorm_fp16(norm_out_.data_as_half(), last_row,
                             weights.final_norm.data_as_half(), 1,
                             config_.hidden_size, config_.rms_norm_eps);
-        cublas_.gemm_fp16_to_fp32(norm_out_.data_as_half(),
+        launch_gemv_fp16_to_fp32(norm_out_.data_as_half(),
                                   weights.lm_head.data_as_half(),
                                   logits.data_as_float(),
-                                  1, config_.vocab_size, config_.hidden_size,
-                                  1.0f, 0.0f, false, true);
+                                  config_.vocab_size, config_.hidden_size);
     } else {
         const float* last_row = final_hidden.data_as_float() + last_offset;
         launch_rmsnorm(norm_out_.data_as_float(), last_row,
