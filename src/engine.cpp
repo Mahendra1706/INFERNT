@@ -58,6 +58,16 @@ void InferenceEngine::initialize(const ModelConfig& config,
     host_logits_.resize(config_.vocab_size);
 
     is_loaded_ = true;
+
+    // Warm up cuBLAS/Tensor Cores and custom CUDA kernels so first-token latency is not skewed by lazy init
+    if (weights_.embedding.is_valid() && !weights_.layers.empty()) {
+        if (max_prefill_batch_ >= 2) {
+            architecture_->forward_batch(input_embedding_, weights_, kv_cache_, 0, 2, logits_);
+        }
+        architecture_->forward(input_embedding_, weights_, kv_cache_, 0, logits_);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        kv_cache_.reset();
+    }
 }
 
 void InferenceEngine::run_forward(int token_id, int position) {
@@ -181,6 +191,7 @@ std::string InferenceEngine::generate(const std::string& prompt,
     auto end_prefill = std::chrono::high_resolution_clock::now();
 
     int next_token = sample_next_token(gen_config.temperature);
+    auto end_ttft = std::chrono::high_resolution_clock::now();
 
     std::string generated_text;
     auto start_decode = std::chrono::high_resolution_clock::now();
@@ -213,10 +224,18 @@ std::string InferenceEngine::generate(const std::string& prompt,
         stats->prompt_tokens = static_cast<int>(prompt_tokens.size());
         stats->generated_tokens = generated_count;
         stats->prefill_ms = std::chrono::duration<double, std::milli>(end_prefill - start_prefill).count();
+        stats->ttft_ms = std::chrono::duration<double, std::milli>(end_ttft - start_prefill).count();
         stats->decode_ms = std::chrono::duration<double, std::milli>(end_decode - start_decode).count();
         stats->total_ms = std::chrono::duration<double, std::milli>(end_all - start_all).count();
-        stats->tokens_per_second = (generated_count > 0 && stats->decode_ms > 0) ?
+        stats->prefill_tokens_per_sec = (stats->prompt_tokens > 0 && stats->prefill_ms > 0.0) ?
+            (stats->prompt_tokens / (stats->prefill_ms / 1000.0)) : 0.0;
+        stats->tokens_per_second = (generated_count > 0 && stats->decode_ms > 0.0) ?
             (generated_count / (stats->decode_ms / 1000.0)) : 0.0;
+        stats->ms_per_token = (generated_count > 0) ?
+            (stats->decode_ms / generated_count) : 0.0;
+        int total_tokens = stats->prompt_tokens + generated_count;
+        stats->end_to_end_tokens_per_sec = (total_tokens > 0 && stats->total_ms > 0.0) ?
+            (total_tokens / (stats->total_ms / 1000.0)) : 0.0;
     }
 
     return generated_text;

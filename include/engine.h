@@ -21,9 +21,13 @@ struct GenerationStats {
     int prompt_tokens = 0;
     int generated_tokens = 0;
     double prefill_ms = 0.0;
+    double ttft_ms = 0.0;
     double decode_ms = 0.0;
     double total_ms = 0.0;
+    double prefill_tokens_per_sec = 0.0;
     double tokens_per_second = 0.0;
+    double end_to_end_tokens_per_sec = 0.0;
+    double ms_per_token = 0.0;
 };
 
 class InferenceEngine {

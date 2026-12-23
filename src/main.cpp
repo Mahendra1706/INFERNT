@@ -1098,16 +1098,17 @@ int main(int argc, char** argv) {
     GPUInfo gpu = cuda_get_device_info(0);
 
     if (!model_dir.empty()) {
-        printf("========================================\n");
-        printf("  INFERNT — CUDA LLM Live Inference\n");
-        printf("========================================\n");
-        cuda_print_device_info(gpu);
+        // Verbose startup logs commented out to keep live inference output clean:
+        // printf("========================================\n");
+        // printf("  INFERNT — CUDA LLM Live Inference\n");
+        // printf("========================================\n");
+        // cuda_print_device_info(gpu);
 
         try {
             InferenceEngine engine;
-            printf("\nLoading model from: %s\n", model_dir.c_str());
+            // printf("\nLoading model from: %s\n", model_dir.c_str());
             engine.load_model(model_dir);
-            engine.config().print();
+            // engine.config().print();
 
             GenerationConfig gen_cfg;
             gen_cfg.max_new_tokens = max_tokens;
@@ -1115,15 +1116,24 @@ int main(int argc, char** argv) {
             gen_cfg.stream_stdout = true;
 
             GenerationStats stats;
-            printf("\nPrompt: %s\nResponse: ", prompt.c_str());
+            printf("Prompt: %s\nResponse: ", prompt.c_str());
             engine.generate(prompt, gen_cfg, &stats);
-            printf("\n\n=== Generation Performance ===\n");
-            printf("  Prompt tokens:   %d\n", stats.prompt_tokens);
-            printf("  New tokens:      %d\n", stats.generated_tokens);
-            printf("  Prefill latency: %.2f ms\n", stats.prefill_ms);
-            printf("  Decode latency:  %.2f ms\n", stats.decode_ms);
-            printf("  Throughput:      %.2f tokens/sec\n", stats.tokens_per_second);
-            printf("==============================\n");
+
+            size_t free_vram = cuda_get_free_memory();
+            double used_mb = (gpu.total_memory - free_vram) / (1024.0 * 1024.0);
+            double total_mb = gpu.total_memory / (1024.0 * 1024.0);
+
+            printf("\n\n=== Inference Metrics ===\n");
+            printf("  Prompt tokens:      %d\n", stats.prompt_tokens);
+            printf("  Generated tokens:   %d\n", stats.generated_tokens);
+            printf("  TTFT (Prefill):     %.2f ms (%.2f tok/s)\n",
+                   stats.ttft_ms, stats.prefill_tokens_per_sec);
+            printf("  Decode latency:     %.2f ms (%.2f tok/s | %.2f ms/tok)\n",
+                   stats.decode_ms, stats.tokens_per_second, stats.ms_per_token);
+            printf("  End-to-end:         %.2f ms (%.2f tok/s)\n",
+                   stats.total_ms, stats.end_to_end_tokens_per_sec);
+            printf("  VRAM used:          %.1f MB / %.1f MB\n", used_mb, total_mb);
+            printf("=========================\n");
             return 0;
         } catch (const std::exception& e) {
             printf("\nError during inference: %s\n", e.what());
