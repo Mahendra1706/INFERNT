@@ -184,6 +184,7 @@ std::string InferenceEngine::generate(const std::string& prompt,
     }
 
     kv_cache_.reset();
+    auto end_tokenize = std::chrono::high_resolution_clock::now();
 
     auto start_prefill = std::chrono::high_resolution_clock::now();
     run_prefill(prompt_tokens);
@@ -223,8 +224,9 @@ std::string InferenceEngine::generate(const std::string& prompt,
     if (stats) {
         stats->prompt_tokens = static_cast<int>(prompt_tokens.size());
         stats->generated_tokens = generated_count;
+        stats->tokenize_ms = std::chrono::duration<double, std::milli>(end_tokenize - start_all).count();
         stats->prefill_ms = std::chrono::duration<double, std::milli>(end_prefill - start_prefill).count();
-        stats->ttft_ms = std::chrono::duration<double, std::milli>(end_ttft - start_prefill).count();
+        stats->ttft_ms = std::chrono::duration<double, std::milli>(end_ttft - start_all).count();
         stats->decode_ms = std::chrono::duration<double, std::milli>(end_decode - start_decode).count();
         stats->total_ms = std::chrono::duration<double, std::milli>(end_all - start_all).count();
         stats->prefill_tokens_per_sec = (stats->prompt_tokens > 0 && stats->prefill_ms > 0.0) ?
@@ -236,6 +238,33 @@ std::string InferenceEngine::generate(const std::string& prompt,
         int total_tokens = stats->prompt_tokens + generated_count;
         stats->end_to_end_tokens_per_sec = (total_tokens > 0 && stats->total_ms > 0.0) ?
             (total_tokens / (stats->total_ms / 1000.0)) : 0.0;
+
+        size_t active_weight_bytes = 0;
+        for (const auto& lw : weights_.layers) {
+            active_weight_bytes += lw.attn_norm.size_bytes() +
+                                   lw.q_proj.size_bytes() + lw.k_proj.size_bytes() +
+                                   lw.v_proj.size_bytes() + lw.o_proj.size_bytes() +
+                                   lw.ffn_norm.size_bytes() +
+                                   lw.gate_proj.size_bytes() + lw.up_proj.size_bytes() +
+                                   lw.down_proj.size_bytes();
+        }
+        active_weight_bytes += weights_.final_norm.size_bytes() + weights_.lm_head.size_bytes();
+
+        size_t total_weight_bytes = active_weight_bytes;
+        if (weights_.embedding.is_valid() &&
+            weights_.embedding.data_ptr() != weights_.lm_head.data_ptr()) {
+            total_weight_bytes += weights_.embedding.size_bytes();
+        }
+
+        size_t kv_bytes = 0;
+        for (const auto& k : kv_cache_.k_cache) kv_bytes += k.size_bytes();
+        for (const auto& v : kv_cache_.v_cache) kv_bytes += v.size_bytes();
+
+        stats->weights_mb = total_weight_bytes / (1024.0 * 1024.0);
+        stats->kv_cache_mb = kv_bytes / (1024.0 * 1024.0);
+        stats->precision = dtype_name(compute_dtype_);
+        stats->decode_bandwidth_gb_s = (stats->ms_per_token > 0.0) ?
+            ((active_weight_bytes / 1e9) / (stats->ms_per_token / 1000.0)) : 0.0;
     }
 
     return generated_text;
