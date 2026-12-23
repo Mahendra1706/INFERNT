@@ -21,10 +21,4 @@ void KVCache::allocate(const ModelConfig& config) {
 
 void KVCache::reset() {
     current_seq_len = 0;
-    for (auto& k : k_cache) {
-        CUDA_CHECK(cudaMemset(k.data_ptr(), 0, k.size_bytes()));
-    }
-    for (auto& v : v_cache) {
-        CUDA_CHECK(cudaMemset(v.data_ptr(), 0, v.size_bytes()));
-    }
 }

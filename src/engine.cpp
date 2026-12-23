@@ -45,12 +45,13 @@ void InferenceEngine::initialize(const ModelConfig& config,
 
     input_embedding_ = Tensor::zeros({1, config_.hidden_size}, DType::FP32, Device::CUDA);
     logits_ = Tensor::zeros({1, config_.vocab_size}, DType::FP32, Device::CUDA);
-    dev_out_token_ = Tensor::zeros({1}, DType::FP32, Device::CUDA);
+    dev_out_token_ = Tensor::zeros({1}, DType::INT32, Device::CUDA);
+    host_logits_.resize(config_.vocab_size);
 
     is_loaded_ = true;
 }
 
-int InferenceEngine::forward_token(int token_id, int position) {
+void InferenceEngine::run_forward(int token_id, int position) {
     if (!is_loaded_) {
         throw std::runtime_error("Engine model is not loaded");
     }
@@ -60,23 +61,26 @@ int InferenceEngine::forward_token(int token_id, int position) {
                             token_id, config_.hidden_size);
 
     architecture_->forward(input_embedding_, weights_, kv_cache_, position, logits_);
-    CUDA_CHECK(cudaDeviceSynchronize());
+}
 
+int InferenceEngine::forward_token(int token_id, int position) {
+    run_forward(token_id, position);
     return sample_next_token(0.0f);
 }
 
 int InferenceEngine::sample_next_token(float temperature) {
     if (temperature <= 0.0f) {
-        launch_argmax(reinterpret_cast<int*>(dev_out_token_.data_as_float()),
+        launch_argmax(dev_out_token_.data_as_int(),
                       logits_.data_as_float(), config_.vocab_size);
-        CUDA_CHECK(cudaDeviceSynchronize());
         int sampled_token = 0;
-        cudaMemcpy(&sampled_token, dev_out_token_.data_as_float(), sizeof(int), cudaMemcpyDeviceToHost);
+        CUDA_CHECK(cudaMemcpy(&sampled_token, dev_out_token_.data_as_int(), sizeof(int), cudaMemcpyDeviceToHost));
         return sampled_token;
     }
 
-    Tensor cpu_logits = logits_.to(Device::CPU);
-    const float* logit_data = cpu_logits.data_as_float();
+    CUDA_CHECK(cudaMemcpy(host_logits_.data(), logits_.data_as_float(),
+                          static_cast<size_t>(config_.vocab_size) * sizeof(float),
+                          cudaMemcpyDeviceToHost));
+    const float* logit_data = host_logits_.data();
 
     float max_val = -1e30f;
     for (int i = 0; i < config_.vocab_size; i++) {
@@ -122,8 +126,9 @@ std::string InferenceEngine::generate(const std::string& prompt,
 
     auto start_prefill = std::chrono::high_resolution_clock::now();
     for (size_t pos = 0; pos < prompt_tokens.size(); pos++) {
-        forward_token(prompt_tokens[pos], static_cast<int>(pos));
+        run_forward(prompt_tokens[pos], static_cast<int>(pos));
     }
+    CUDA_CHECK(cudaDeviceSynchronize());
     auto end_prefill = std::chrono::high_resolution_clock::now();
 
     int next_token = sample_next_token(gen_config.temperature);
@@ -149,7 +154,7 @@ std::string InferenceEngine::generate(const std::string& prompt,
             break;
         }
 
-        forward_token(next_token, current_pos);
+        run_forward(next_token, current_pos);
         next_token = sample_next_token(gen_config.temperature);
     }
     auto end_decode = std::chrono::high_resolution_clock::now();

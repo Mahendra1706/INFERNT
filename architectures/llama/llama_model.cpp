@@ -45,17 +45,17 @@ void LlamaArchitecture::allocate_activations(const ModelConfig &config,
 void LlamaArchitecture::forward(const Tensor &input_embeddings,
                                 const ModelWeights &weights, KVCache &kv_cache,
                                 int position, Tensor &logits) {
-  hidden_states_.copy_from(input_embeddings);
+  Tensor *cur = &hidden_states_;
+  Tensor *nxt = &next_hidden_states_;
 
   for (int i = 0; i < config_.num_layers; i++) {
-    layer_forward(hidden_states_, weights.layers[i], kv_cache, position, i,
-                  next_hidden_states_);
-    // Swap hidden_states and next_hidden_states (just copy for simplicity or
-    // swap data pointers)
-    hidden_states_.copy_from(next_hidden_states_);
+    const Tensor &layer_in = (i == 0) ? input_embeddings : *cur;
+    layer_forward(layer_in, weights.layers[i], kv_cache, position, i, *nxt);
+    std::swap(cur, nxt);
   }
 
-  launch_rmsnorm(norm_out_.data_as_float(), hidden_states_.data_as_float(),
+  const Tensor &final_hidden = (config_.num_layers > 0) ? *cur : input_embeddings;
+  launch_rmsnorm(norm_out_.data_as_float(), final_hidden.data_as_float(),
                  weights.final_norm.data_as_float(), max_batch_size_,
                  config_.hidden_size, config_.rms_norm_eps);
 

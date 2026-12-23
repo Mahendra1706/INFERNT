@@ -44,6 +44,7 @@ public:
                          const GenerationConfig& gen_config = GenerationConfig(),
                          GenerationStats* stats = nullptr);
 
+    void run_forward(int token_id, int position);
     int forward_token(int token_id, int position);
     int sample_next_token(float temperature = 0.0f);
 
@@ -62,5 +63,6 @@ private:
     Tensor input_embedding_;
     Tensor logits_;
     Tensor dev_out_token_;
+    std::vector<float> host_logits_;
     bool is_loaded_;
 };
