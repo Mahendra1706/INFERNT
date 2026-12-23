@@ -809,6 +809,273 @@ bool test_architecture_generalization() {
     return true;
 }
 
+bool test_long_seq_attention() {
+    printf("\n--- Test: Long-Seq Attention (seq_len > 1024) ---\n");
+    int num_q_heads = 2;
+    int num_kv_heads = 1;
+    int head_dim = 64;
+    int max_seq = 2048;
+    int seq_len = 1500;
+    float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    auto q_cpu = Tensor::zeros({num_q_heads * head_dim}, DType::FP32, Device::CPU);
+    float* q = q_cpu.data_as_float();
+    for (int i = 0; i < num_q_heads * head_dim; i++) q[i] = 1.0f;
+
+    auto kc_cpu = Tensor::zeros({num_kv_heads, max_seq, head_dim}, DType::FP32, Device::CPU);
+    auto vc_cpu = Tensor::zeros({num_kv_heads, max_seq, head_dim}, DType::FP32, Device::CPU);
+    float* kc = kc_cpu.data_as_float();
+    float* vc = vc_cpu.data_as_float();
+
+    for (int s = 0; s < seq_len; s++) {
+        float k_val = (s == 1400) ? 10.0f : 0.0f;
+        float v_val = (s == 1400) ? 7.5f : 1.0f;
+        for (int d = 0; d < head_dim; d++) {
+            kc[s * head_dim + d] = k_val;
+            vc[s * head_dim + d] = v_val;
+        }
+    }
+
+    auto q_gpu = q_cpu.to(Device::CUDA);
+    auto kc_gpu = kc_cpu.to(Device::CUDA);
+    auto vc_gpu = vc_cpu.to(Device::CUDA);
+    auto scores_gpu = Tensor::zeros({num_q_heads, seq_len}, DType::FP32, Device::CUDA);
+    auto out_gpu = Tensor::zeros({num_q_heads * head_dim}, DType::FP32, Device::CUDA);
+
+    launch_attention_scores(scores_gpu.data_as_float(), q_gpu.data_as_float(),
+                            kc_gpu.data_as_float(), num_q_heads, num_kv_heads,
+                            head_dim, seq_len, max_seq, scale);
+    launch_softmax(scores_gpu.data_as_float(), scores_gpu.data_as_float(),
+                   num_q_heads, seq_len);
+    launch_attention_values(out_gpu.data_as_float(), scores_gpu.data_as_float(),
+                            vc_gpu.data_as_float(), num_q_heads, num_kv_heads,
+                            head_dim, seq_len, max_seq);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    auto out_cpu = out_gpu.to(Device::CPU);
+    const float* o = out_cpu.data_as_float();
+    if (std::fabs(o[0] - 7.5f) > 1e-3f) {
+        printf("  FAILED: expected ~7.5 at pos 1400, got %.4f\n", o[0]);
+        return false;
+    }
+    printf("  PASSED\n");
+    return true;
+}
+
+bool test_fp16_pipeline() {
+    printf("\n--- Test: FP16 Tensor Core GEMM & Kernels ---\n");
+    int M = 2, N = 4, K = 8;
+    auto a_cpu = Tensor::zeros({M, K}, DType::FP16, Device::CPU);
+    auto b_cpu = Tensor::zeros({N, K}, DType::FP16, Device::CPU);
+    __half* ah = a_cpu.data_as_half();
+    __half* bh = b_cpu.data_as_half();
+    for (int i = 0; i < M * K; i++) ah[i] = __float2half(0.5f);
+    for (int i = 0; i < N * K; i++) bh[i] = __float2half(1.0f);
+
+    auto a_gpu = a_cpu.to(Device::CUDA);
+    auto b_gpu = b_cpu.to(Device::CUDA);
+    auto c_gpu = Tensor::zeros({M, N}, DType::FP16, Device::CUDA);
+
+    CublasWrapper cublas;
+    cublas.gemm_fp16(a_gpu.data_as_half(), b_gpu.data_as_half(),
+                     c_gpu.data_as_half(), M, N, K, 1.0f, 0.0f, false, true);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    auto c_cpu = c_gpu.to(Device::CPU);
+    const __half* ch = c_cpu.data_as_half();
+    for (int i = 0; i < M * N; i++) {
+        if (std::fabs(__half2float(ch[i]) - 4.0f) > 1e-2f) {
+            printf("  FAILED FP16 GEMM at %d: got %.4f\n", i, __half2float(ch[i]));
+            return false;
+        }
+    }
+
+    auto norm_w = Tensor::zeros({K}, DType::FP16, Device::CPU);
+    for (int i = 0; i < K; i++) norm_w.data_as_half()[i] = __float2half(1.0f);
+    auto norm_w_gpu = norm_w.to(Device::CUDA);
+    auto norm_out_gpu = Tensor::zeros({M, K}, DType::FP16, Device::CUDA);
+    launch_rmsnorm_fp16(norm_out_gpu.data_as_half(), a_gpu.data_as_half(),
+                        norm_w_gpu.data_as_half(), M, K, 1e-5f);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    auto norm_out_cpu = norm_out_gpu.to(Device::CPU);
+    if (std::fabs(__half2float(norm_out_cpu.data_as_half()[0]) - 1.0f) > 1e-2f) {
+        printf("  FAILED FP16 RMSNorm\n");
+        return false;
+    }
+
+    printf("  PASSED\n");
+    return true;
+}
+
+bool test_batched_prefill_equivalence() {
+    printf("\n--- Test: Batched Prefill Equivalence ---\n");
+    ModelConfig cfg;
+    cfg.architecture = "LlamaForCausalLM";
+    cfg.vocab_size = 32;
+    cfg.hidden_size = 64;
+    cfg.num_layers = 2;
+    cfg.num_attention_heads = 4;
+    cfg.num_key_value_heads = 2;
+    cfg.intermediate_size = 128;
+    cfg.max_seq_len = 32;
+    cfg.rms_norm_eps = 1e-5f;
+    cfg.rope_theta = 10000.0f;
+    cfg.derive_computed_fields();
+
+    int q_size = cfg.num_attention_heads * cfg.head_dim;
+    int kv_size = cfg.num_key_value_heads * cfg.head_dim;
+
+    auto make_filled = [](const std::vector<int>& shape, float base) {
+        Tensor cpu = Tensor::zeros(shape, DType::FP32, Device::CPU);
+        float* d = cpu.data_as_float();
+        for (int64_t i = 0; i < cpu.num_elements(); i++) {
+            d[i] = base * std::sin(static_cast<float>(i + 1) * 0.13f);
+        }
+        return cpu.to(Device::CUDA);
+    };
+
+    ModelWeights weights;
+    weights.final_norm = make_filled({cfg.hidden_size}, 1.0f);
+    weights.lm_head = make_filled({cfg.vocab_size, cfg.hidden_size}, 0.2f);
+    for (int i = 0; i < cfg.num_layers; i++) {
+        TransformerLayerWeights lw;
+        lw.attn_norm = make_filled({cfg.hidden_size}, 1.0f);
+        lw.q_proj = make_filled({q_size, cfg.hidden_size}, 0.15f);
+        lw.k_proj = make_filled({kv_size, cfg.hidden_size}, 0.15f);
+        lw.v_proj = make_filled({kv_size, cfg.hidden_size}, 0.15f);
+        lw.o_proj = make_filled({cfg.hidden_size, q_size}, 0.15f);
+        lw.ffn_norm = make_filled({cfg.hidden_size}, 1.0f);
+        lw.gate_proj = make_filled({cfg.intermediate_size, cfg.hidden_size}, 0.12f);
+        lw.up_proj = make_filled({cfg.intermediate_size, cfg.hidden_size}, 0.12f);
+        lw.down_proj = make_filled({cfg.hidden_size, cfg.intermediate_size}, 0.12f);
+        weights.layers.push_back(std::move(lw));
+    }
+
+    int num_tokens = 6;
+    auto emb_cpu = Tensor::zeros({num_tokens, cfg.hidden_size}, DType::FP32, Device::CPU);
+    for (int64_t i = 0; i < emb_cpu.num_elements(); i++) {
+        emb_cpu.data_as_float()[i] = 0.25f * std::cos(static_cast<float>(i + 1) * 0.07f);
+    }
+
+    CublasWrapper cublas;
+    LlamaArchitecture seq_arch(cublas);
+    seq_arch.allocate_activations(cfg, 1, DType::FP32);
+    KVCache seq_kv;
+    seq_kv.allocate(cfg, DType::FP32);
+    auto seq_logits = Tensor::zeros({1, cfg.vocab_size}, DType::FP32, Device::CUDA);
+
+    for (int t = 0; t < num_tokens; t++) {
+        auto tok_emb_cpu = Tensor::zeros({1, cfg.hidden_size}, DType::FP32, Device::CPU);
+        std::memcpy(tok_emb_cpu.data_as_float(),
+                    emb_cpu.data_as_float() + t * cfg.hidden_size,
+                    static_cast<size_t>(cfg.hidden_size) * sizeof(float));
+        auto tok_emb_gpu = tok_emb_cpu.to(Device::CUDA);
+        seq_arch.forward(tok_emb_gpu, weights, seq_kv, t, seq_logits);
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    auto seq_out = seq_logits.to(Device::CPU);
+
+    LlamaArchitecture batch_arch(cublas);
+    batch_arch.allocate_activations(cfg, num_tokens, DType::FP32);
+    KVCache batch_kv;
+    batch_kv.allocate(cfg, DType::FP32);
+    auto batch_emb_gpu = emb_cpu.to(Device::CUDA);
+    auto batch_logits = Tensor::zeros({1, cfg.vocab_size}, DType::FP32, Device::CUDA);
+    batch_arch.forward_batch(batch_emb_gpu, weights, batch_kv, 0, num_tokens, batch_logits);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    auto batch_out = batch_logits.to(Device::CPU);
+
+    for (int i = 0; i < cfg.vocab_size; i++) {
+        float diff = std::fabs(seq_out.data_as_float()[i] - batch_out.data_as_float()[i]);
+        if (diff > 1e-4f) {
+            printf("  FAILED at logit %d: seq=%.6f batch=%.6f diff=%.6f\n",
+                   i, seq_out.data_as_float()[i], batch_out.data_as_float()[i], diff);
+            return false;
+        }
+    }
+    printf("  PASSED\n");
+    return true;
+}
+
+bool test_checkpoint_loader_v2() {
+    printf("\n--- Test: INFT v2 FP16 Checkpoint Loader ---\n");
+    std::string cfg_path = "/tmp/infernt_v2_cfg.json";
+    std::string bin_path = "/tmp/infernt_v2_model.bin";
+    {
+        std::ofstream f(cfg_path);
+        f << "{\n"
+          << "  \"architecture\": \"LlamaForCausalLM\",\n"
+          << "  \"vocab_size\": 16,\n"
+          << "  \"hidden_size\": 16,\n"
+          << "  \"num_layers\": 1,\n"
+          << "  \"num_attention_heads\": 2,\n"
+          << "  \"num_key_value_heads\": 2,\n"
+          << "  \"intermediate_size\": 32,\n"
+          << "  \"max_seq_len\": 32\n"
+          << "}\n";
+    }
+    ModelConfig cfg = CheckpointLoader::load_config(cfg_path);
+
+    struct Entry { std::string name; std::vector<int> dims; uint64_t off; uint64_t bytes; };
+    std::vector<Entry> entries = {
+        {"model.embed_tokens.weight", {16, 16}, 0, 256 * 2},
+        {"model.norm.weight", {16}, 0, 16 * 2}
+    };
+    uint64_t dir_size = 0;
+    for (auto& e : entries) {
+        dir_size += 4 + e.name.size() + 4 + 4 + 4 * e.dims.size() + 8 + 8 + 8;
+    }
+    auto align64 = [](uint64_t v) { return (v + 63ULL) & ~63ULL; };
+    uint64_t cursor = align64(16 + dir_size);
+    for (auto& e : entries) {
+        e.off = cursor;
+        cursor = align64(cursor + e.bytes);
+    }
+
+    {
+        std::ofstream f(bin_path, std::ios::binary);
+        uint32_t header[4] = {0x494E4654, 2, static_cast<uint32_t>(entries.size()), 0};
+        f.write(reinterpret_cast<char*>(header), 16);
+        for (const auto& e : entries) {
+            int32_t nl = static_cast<int32_t>(e.name.size());
+            uint32_t dt = 1;  // FP16
+            int32_t nd = static_cast<int32_t>(e.dims.size());
+            int64_t elems = static_cast<int64_t>(e.bytes / 2);
+            f.write(reinterpret_cast<char*>(&nl), 4);
+            f.write(e.name.data(), nl);
+            f.write(reinterpret_cast<char*>(&dt), 4);
+            f.write(reinterpret_cast<char*>(&nd), 4);
+            for (int d : e.dims) {
+                int32_t dv = d;
+                f.write(reinterpret_cast<char*>(&dv), 4);
+            }
+            f.write(reinterpret_cast<char*>(&elems), 8);
+            f.write(reinterpret_cast<const char*>(&e.off), 8);
+            f.write(reinterpret_cast<const char*>(&e.bytes), 8);
+        }
+        for (const auto& e : entries) {
+            uint64_t pos = static_cast<uint64_t>(f.tellp());
+            if (e.off > pos) {
+                std::vector<char> pad(e.off - pos, 0);
+                f.write(pad.data(), pad.size());
+            }
+            std::vector<__half> vals(e.bytes / 2, __float2half(0.5f));
+            f.write(reinterpret_cast<char*>(vals.data()), e.bytes);
+        }
+    }
+
+    ModelWeights w;
+    CheckpointLoader::load_weights(bin_path, cfg, w, Device::CUDA);
+    if (!w.embedding.is_valid() || w.embedding.dtype() != DType::FP16 ||
+        !w.final_norm.is_valid() || !w.lm_head.is_valid() ||
+        w.lm_head.data_ptr() != w.embedding.data_ptr()) {
+        printf("  FAILED: v2 FP16 load or tied lm_head alias check\n");
+        return false;
+    }
+    printf("  PASSED\n");
+    return true;
+}
+
 int main(int argc, char** argv) {
     std::string model_dir;
     std::string prompt = "Once upon a time";
@@ -929,6 +1196,12 @@ int main(int argc, char** argv) {
 
     printf("\n=== Module: Cross-Architecture Generalization ===\n");
     run_test("Architecture Generalization", test_architecture_generalization);
+
+    printf("\n=== Module: Accelerated Engine & Kernel Verification ===\n");
+    run_test("Long-Seq Attention (>1024)", test_long_seq_attention);
+    run_test("FP16 Tensor Core & Kernels", test_fp16_pipeline);
+    run_test("Batched Prefill Equivalence", test_batched_prefill_equivalence);
+    run_test("INFT v2 FP16 Checkpoint Loader", test_checkpoint_loader_v2);
 
     printf("\n========================================\n");
     printf("  Results: %d passed, %d failed\n", passed, failed);
