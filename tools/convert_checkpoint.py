@@ -13,6 +13,8 @@ def parse_args():
                         help="Hugging Face model ID or local directory")
     parser.add_argument("--output_dir", type=str, default="./model_checkpoint",
                         help="Target directory for converted files")
+    parser.add_argument("--dtype", type=str, choices=["fp16", "fp32"], default="fp16",
+                        help="Weight storage dtype (default: fp16)")
     return parser.parse_args()
 
 def convert_config(hf_config, output_path):
@@ -81,16 +83,19 @@ def convert_tokenizer(tokenizer, output_path):
             scores_list.append(-float(i))
 
     with open(output_path, "wb") as f:
-        f.write(struct.pack("II", vocab_size, max_token_len))
+        f.write(struct.pack("<II", vocab_size, max_token_len))
         for i, piece_bytes in enumerate(tokens):
             score = scores_list[i]
             length = len(piece_bytes)
-            f.write(struct.pack("fi", score, length))
+            f.write(struct.pack("<fi", score, length))
             f.write(piece_bytes)
 
     print(f"Exported tokenizer ({vocab_size} tokens) to {output_path}")
 
-def convert_weights(model, output_path):
+def align_up(value, alignment=64):
+    return (value + alignment - 1) & ~(alignment - 1)
+
+def convert_weights(model, output_path, dtype_str="fp16"):
     state_dict = model.state_dict()
     tensor_names = []
 
@@ -118,34 +123,75 @@ def convert_weights(model, output_path):
         tensor_names.append("model.norm.weight")
 
     if "lm_head.weight" in state_dict:
-        tensor_names.append("lm_head.weight")
-    elif "model.embed_tokens.weight" in state_dict:
-        state_dict["lm_head.weight"] = state_dict["model.embed_tokens.weight"].clone()
-        tensor_names.append("lm_head.weight")
+        # Skip writing duplicate lm_head if weights are tied to embed_tokens
+        emb = state_dict.get("model.embed_tokens.weight")
+        lm_head = state_dict["lm_head.weight"]
+        is_tied = getattr(model.config, "tie_word_embeddings", False) and (
+            emb is not None and emb.data_ptr() == lm_head.data_ptr()
+        )
+        if not is_tied:
+            tensor_names.append("lm_head.weight")
+        else:
+            print("  Detected tied embeddings; omitting duplicate lm_head.weight on disk")
+
+    dtype_code = 1 if dtype_str == "fp16" else 0  # Matches DType::FP16=1, DType::FP32=0
+    target_torch_dtype = torch.float16 if dtype_str == "fp16" else torch.float32
+    np_dtype = np.float16 if dtype_str == "fp16" else np.float32
+
+    # Precompute central directory metadata & 64-byte aligned offsets
+    header_size = 16  # magic, version, tensor_count, flags
+    dir_size = 0
+    records = []
+    for name in tensor_names:
+        t = state_dict[name]
+        name_bytes = name.encode("utf-8")
+        dims = list(t.shape)
+        num_elements = int(t.numel())
+        data_bytes = num_elements * (2 if dtype_code == 1 else 4)
+        # Descriptor: name_len(4) + name + dtype(4) + num_dims(4) + dims(4*nd) + num_elements(8) + offset(8) + bytes(8)
+        dir_size += 4 + len(name_bytes) + 4 + 4 + 4 * len(dims) + 8 + 8 + 8
+        records.append((name, name_bytes, dims, num_elements, data_bytes))
+
+    cursor = align_up(header_size + dir_size, 64)
+    offsets = []
+    for _, _, _, _, data_bytes in records:
+        offsets.append(cursor)
+        cursor = align_up(cursor + data_bytes, 64)
 
     with open(output_path, "wb") as f:
         magic = 0x494E4654
-        version = 1
-        tensor_count = len(tensor_names)
-        f.write(struct.pack("III", magic, version, tensor_count))
+        version = 2
+        tensor_count = len(records)
+        flags = 0
+        f.write(struct.pack("<IIII", magic, version, tensor_count, flags))
 
-        for name in tensor_names:
-            tensor = state_dict[name].float().contiguous().cpu().numpy()
-            name_bytes = name.encode("utf-8")
-            name_len = len(name_bytes)
-            dims = list(tensor.shape)
-            num_dims = len(dims)
-            num_elements = int(tensor.size)
-
-            f.write(struct.pack("i", name_len))
+        for idx, (_, name_bytes, dims, num_elements, data_bytes) in enumerate(records):
+            f.write(struct.pack("<i", len(name_bytes)))
             f.write(name_bytes)
-            f.write(struct.pack("i", num_dims))
+            f.write(struct.pack("<Ii", dtype_code, len(dims)))
             for d in dims:
-                f.write(struct.pack("i", int(d)))
-            f.write(struct.pack("q", num_elements))
-            f.write(tensor.tobytes())
+                f.write(struct.pack("<i", int(d)))
+            f.write(struct.pack("<qQQ", num_elements, offsets[idx], data_bytes))
 
-    print(f"Exported {len(tensor_names)} tensors to {output_path}")
+        # Write 64-byte aligned little-endian payloads
+        for idx, (name, _, _, _, data_bytes) in enumerate(records):
+            pad = offsets[idx] - f.tell()
+            if pad > 0:
+                f.write(b"\x00" * pad)
+            arr = (
+                state_dict[name]
+                .to(dtype=target_torch_dtype)
+                .contiguous()
+                .cpu()
+                .numpy()
+                .astype(np_dtype, copy=False)
+            )
+            if arr.dtype.byteorder == ">":
+                arr = arr.byteswap()
+            f.write(arr.tobytes())
+
+    total_mb = os.path.getsize(output_path) / (1024 * 1024)
+    print(f"Exported {len(records)} tensors ({dtype_str.upper()}, INFT v2) to {output_path} ({total_mb:.1f} MB)")
 
 def main():
     args = parse_args()
@@ -164,10 +210,11 @@ def main():
     tokenizer_path = os.path.join(args.output_dir, "tokenizer.bin")
     convert_tokenizer(tokenizer, tokenizer_path)
 
-    print(f"Loading model weights from {args.model}...")
-    model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=torch.float32, low_cpu_mem_usage=True)
+    print(f"Loading model weights ({args.dtype.upper()}) from {args.model}...")
+    load_dtype = torch.float16 if args.dtype == "fp16" else torch.float32
+    model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=load_dtype, low_cpu_mem_usage=True)
     weights_path = os.path.join(args.output_dir, "model.bin")
-    convert_weights(model, weights_path)
+    convert_weights(model, weights_path, dtype_str=args.dtype)
 
     print(f"Conversion completed successfully! Artifacts saved in {args.output_dir}")
 

@@ -160,6 +160,34 @@ const float* Tensor::data_as_float() const {
     return static_cast<const float*>(data_);
 }
 
+__half* Tensor::data_as_half() {
+    if (dtype_ != DType::FP16) {
+        throw std::runtime_error("Tensor is not FP16");
+    }
+    return static_cast<__half*>(data_);
+}
+
+const __half* Tensor::data_as_half() const {
+    if (dtype_ != DType::FP16) {
+        throw std::runtime_error("Tensor is not FP16");
+    }
+    return static_cast<const __half*>(data_);
+}
+
+int* Tensor::data_as_int() {
+    if (dtype_ != DType::INT32) {
+        throw std::runtime_error("Tensor is not INT32");
+    }
+    return static_cast<int*>(data_);
+}
+
+const int* Tensor::data_as_int() const {
+    if (dtype_ != DType::INT32) {
+        throw std::runtime_error("Tensor is not INT32");
+    }
+    return static_cast<const int*>(data_);
+}
+
 int Tensor::dim() const { return static_cast<int>(shape_.size()); }
 int Tensor::size(int d) const { return shape_.at(d); }
 const std::vector<int>& Tensor::shape() const { return shape_; }
@@ -196,6 +224,10 @@ Tensor Tensor::reshape(const std::vector<int>& new_shape) const {
     return result;
 }
 
+Tensor Tensor::alias() const {
+    return reshape(shape_);
+}
+
 void Tensor::print_info(const std::string& label) const {
     if (!label.empty()) {
         printf("%s: ", label.c_str());
@@ -215,17 +247,25 @@ void Tensor::print_data(int max_elements) const {
         printf("[Tensor on GPU — transfer to CPU to print data]\n");
         return;
     }
-    if (dtype_ != DType::FP32) {
-        printf("[print_data only supports FP32 currently]\n");
+    if (dtype_ != DType::FP32 && dtype_ != DType::FP16) {
+        printf("[print_data only supports FP32/FP16 currently]\n");
         return;
     }
 
-    const float* d = data_as_float();
     int count = std::min(static_cast<int>(num_elements_), max_elements);
     printf("[");
-    for (int i = 0; i < count; i++) {
-        if (i > 0) printf(", ");
-        printf("%.6f", d[i]);
+    if (dtype_ == DType::FP32) {
+        const float* d = data_as_float();
+        for (int i = 0; i < count; i++) {
+            if (i > 0) printf(", ");
+            printf("%.6f", d[i]);
+        }
+    } else {
+        const __half* d = data_as_half();
+        for (int i = 0; i < count; i++) {
+            if (i > 0) printf(", ");
+            printf("%.6f", __half2float(d[i]));
+        }
     }
     if (count < num_elements_) {
         printf(", ... (%ld more)", (long)(num_elements_ - count));

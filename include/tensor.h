@@ -4,14 +4,15 @@
 #include <string>
 #include <cstddef>
 #include <cstdint>
+#include <cuda_fp16.h>
 
 enum class DType {
-    FP32,
-    FP16,
-    BF16,
-    INT32,
-    INT64,
-    UINT8
+    FP32 = 0,
+    FP16 = 1,
+    BF16 = 2,
+    INT32 = 3,
+    INT64 = 4,
+    UINT8 = 5
 };
 
 enum class Device {
@@ -48,6 +49,12 @@ public:
     float* data_as_float();
     const float* data_as_float() const;
 
+    __half* data_as_half();
+    const __half* data_as_half() const;
+
+    int* data_as_int();
+    const int* data_as_int() const;
+
     int dim() const;
     int size(int d) const;
     const std::vector<int>& shape() const;
@@ -61,6 +68,7 @@ public:
     bool is_valid() const;
 
     Tensor reshape(const std::vector<int>& new_shape) const;
+    Tensor alias() const;
 
     void print_info(const std::string& label = "") const;
     void print_data(int max_elements = 20) const;
