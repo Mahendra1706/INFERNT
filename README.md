@@ -50,8 +50,8 @@ The runtime enforces strict decoupling across the inference stack:
    All intermediate activation buffers, KV caches, and projection tensors are allocated once during engine initialization. The autoregressive decode loop executes with **zero dynamic memory allocations (`cudaMalloc`)**, eliminating memory fragmentation, page locks, and GPU synchronization overhead during generation.
 
 2. **Compute-Bound vs. Memory-Bound Specialization**:
-   - **Compute-Bound Operations**: Large matrix multiplications ($Q, K, V, O, \text{Gate}, \text{Up}, \text{Down}, \text{LM Head}$) are dispatched to optimized cuBLAS FP32 GEMMs (`cublasSgemm`) to achieve peak FLOPS.
-   - **Memory-Bandwidth Bound Operations**: Elementwise activations and reductions (RMSNorm, RoPE, Softmax, SwiGLU, Residual additions, Argmax sampling) are executed via custom hand-written CUDA kernels with coalesced memory accesses and warp/block-level shared memory reductions.
+   - **Compute-Bound Operations**: During batched prefill ($M = N_{\text{prompt}}$), projections ($Q, K, V, O, \text{Gate}, \text{Up}, \text{Down}$) execute via mixed-precision FP16 Tensor Core GEMMs (`cublasGemmEx` with `CUBLAS_COMPUTE_32F`). During single-token decode ($M = 1$), custom 128-bit vectorized FP16 GEMV (`Half8`) and fused `QKV` / `Gate+Up+SiLU` kernels saturate VRAM bandwidth.
+   - **Memory-Bandwidth Bound Operations**: Elementwise activations and reductions (RMSNorm, RoPE, Softmax, SwiGLU, Residual additions, Argmax sampling) execute via custom hand-written CUDA kernels (`FP16`/`FP32` I/O with `FP32` register accumulation) using coalesced memory accesses and warp-shuffle (`__shfl_down_sync`) reductions.
 
 3. **Numerically Stable Parallel Softmax**:
    Replaces naive atomic reductions with power-of-2 shared-memory parallel reduction trees. Operates reliably on arbitrary floating-point values—including negative attention dot products—preventing catastrophic cancellation, exponential overflow, and NaN generation.
@@ -308,15 +308,19 @@ INFERNT/
 │       └── llama_model.cpp     Multi-layer sequencing and LM head execution
 │
 ├── cuda/                       Custom CUDA kernel implementations
-│   ├── activation.cu           SwiGLU (SiLU elementwise product) kernel
-│   ├── attention.cu            GQA attention score & value kernels
-│   ├── embedding.cu            Embedding table lookup kernel
-│   ├── kv_cache.cu             KV cache position append kernel
-│   ├── residual.cu             Elementwise residual addition kernel
-│   ├── rmsnorm.cu              RMSNorm with shared-memory reduction
-│   ├── rope.cu                 Hugging Face split-half RoPE kernel
-│   ├── sampling.cu             Parallel argmax reduction sampling kernel
-│   └── softmax.cu              Numerically stable power-of-2 tree reduction softmax
+│   ├── activation.cu           SwiGLU (SiLU elementwise product) kernel (FP32/FP16)
+│   ├── attention.cu            Coalesced GQA decode & fused online-softmax prefill kernels
+│   ├── embedding.cu            Single & batched embedding lookup kernels (FP32/FP16)
+│   ├── gemv.cu                 128-bit vectorized FP16 GEMV & fused QKV / Gate+Up+SiLU
+│   ├── kv_cache.cu             Fused K+V single & batched cache append kernels
+│   ├── residual.cu             Elementwise residual addition kernel (FP32/FP16)
+│   ├── rmsnorm.cu              Warp-shuffle RMSNorm kernel (FP32/FP16)
+│   ├── rope.cu                 Batched Hugging Face split-half RoPE kernel (FP32/FP16)
+│   ├── sampling.cu             Warp-shuffle argmax reduction sampling kernel
+│   └── softmax.cu              Numerically stable warp-shuffle softmax
+│
+├── docs/
+│   └── OPTIMIZATION_REPORT.md  Detailed v1 -> v2 bottleneck & optimization report
 │
 ├── gemm/
 │   └── cublas_wrapper.cu       cuBLAS handle management and GEMM execution
@@ -335,52 +339,54 @@ INFERNT/
 
 ## Technical Performance & Metrics
 
-When running inference, `InferenceEngine` outputs clean response text and inference telemetry:
+When running inference, `InferenceEngine` outputs clean response text and full hardware-level telemetry:
 
 ```
-Prompt: Once upon a time,
+Prompt: Explain how CUDA warps, shared memory bank conflicts, ...
 Response: ...
 
-=== Inference Metrics ===
-  Prompt tokens:      6
-  Generated tokens:   128
-  TTFT (Prefill):     178.11 ms (33.69 tok/s)
-  Decode latency:     1274.79 ms (100.41 tok/s | 9.96 ms/tok)
-  End-to-end:         1452.90 ms (92.23 tok/s)
-=========================
+=== Inference Metrics (FP16) ===
+  Model load:         1035.56 ms (Weights: 2098.2 MB | KV Cache: 44.0 MB)
+  Tokenization:       0.23 ms (44 prompt tokens)
+  Prefill:            21.48 ms (2048.16 tok/s) | TTFT: 21.93 ms
+  Decode:             1148.55 ms (128 tokens | 111.44 tok/s | 8.97 ms/tok)
+  Effective DRAM BW:  230.58 GB/s
+  End-to-end:         1170.48 ms (146.95 tok/s)
+  VRAM used:          2294.9 MB / 14912.7 MB
+================================
 ```
 
-*(Latest improvements add a cuBLAS/kernel warmup pass at initialization plus 128-bit vectorized FP16 GEMV and fused QKV / Gate+Up+SiLU decode kernels to eliminate cold-start TTFT overhead and push decode throughput further.)*
+For a complete file-by-file breakdown of every bottleneck fixed between v1 and v2, see [docs/OPTIMIZATION_REPORT.md](docs/OPTIMIZATION_REPORT.md).
 
 ### Comparative Benchmark: INFERNT vs. llama.cpp
 
 The table below compares **INFERNT** against **llama.cpp** on the **identical hardware and model target**:
-* **Hardware**: NVIDIA Tesla T4 GPU (16 GB GDDR6, Turing Architecture, sm_75)
+* **Hardware**: NVIDIA Tesla T4 GPU (16 GB GDDR6, Turing Architecture, sm_75, 320 GB/s DRAM peak)
 * **Model**: `TinyLlama/TinyLlama-1.1B-Chat-v1.0` (22 layers, hidden dimension 2048, 32 Q heads, 4 KV groups)
 
-| Metric | INFERNT (v1 FP32 Baseline) | INFERNT (FP16 + Tensor Cores + Batched Prefill) | llama.cpp (Reference Engine) |
+| Metric | INFERNT v1 (FP32 Sequential) | INFERNT v2 (FP16 + Batched Prefill + Fused GEMV) | llama.cpp (Reference Engine) |
 |---|---|---|---|
-| **Decode Speed** | 53.10 tokens/sec | **100.41 tokens/sec** | **138.17 ± 0.73 tokens/sec** |
-| **Per-Token Latency (Mean)** | 18.83 ms | **9.96 ms** | **7.24 ms** |
-| **End-to-End Speed** | ~46.9 tokens/sec | **92.23 tokens/sec** | **135.13 ± 0.75 tokens/sec** |
-| **Prefill / TTFT (Cold vs Warm)** | 158.70 ms (7 tokens) | 178.11 ms (6 tokens, cold `cublasLt` init)* | **24.74 ± 0.40 ms** |
+| **Prefill Speed** | ~44.1 tok/s | **2,048.16 tok/s** (44 tokens) | **3,088.72 ± 78.11 tok/s** |
+| **Time to First Token (TTFT)** | 158.70 ms (7 tokens) | **21.93 ms** (44 tokens) | **24.74 ± 0.40 ms** |
+| **Decode Speed** | 53.10 tok/s | **111.44 tok/s** | **138.17 ± 0.73 tok/s** |
+| **Per-Token Latency (TPOT)** | 18.83 ms | **8.97 ms** | **7.24 ms** |
+| **End-to-End Speed** | ~46.9 tok/s | **146.95 tok/s** | **135.13 ± 0.75 tok/s** |
+| **VRAM Used** | ~4.7+ GB (`FP32`) | **2,294.9 MB** (`2098.2 MB` weights + `44.0 MB` KV) | — |
 
 #### Performance & Architectural Analysis
 
-1. **Autoregressive Decode Throughput (53.10 → 100.41 tok/s)**:
-   * Transitioning weights and KV cache to **FP16** (`INFT v2`) halved memory bandwidth pressure and cut per-token latency from **18.83 ms** down to **9.96 ms** (**1.89× speedup**).
-   * Follow-up decode optimizations replace `cublasGemmEx` `M = 1` GEMV overhead with custom **128-bit (`uint4`) vectorized FP16 GEMV** kernels and **fused QKV / Gate+Up+SiLU** projections, alongside warp-shuffle reductions and coalesced GQA attention.
-
-2. **Prefill Throughput & Time to First Token (TTFT)**:
-   * Batched prefill runs `M = N_prompt` through Tensor Core `cublasGemmEx` projections and a fused online-softmax causal attention kernel (zero $N \times N$ score matrix).
-   * The measured **178.11 ms** on 6 prompt tokens included one-time cold `cublasLt` lazy initialization on the first `cublasGemmEx` call; engine initialization now runs a warmup pass so live TTFT reflects true compute latency.
+1. **Batched Tensor Core Prefill (44.1 → 2,048.16 tok/s, ~46.4× speedup)**:
+   * Replacing token-by-token prefill with chunked batched `cublasGemmEx` (`M = N_prompt`) and a fused **online-softmax causal GQA attention** kernel cut TTFT from **158.70 ms** down to **21.93 ms**.
+2. **FP16 Vectorized Decode & Fused Projections (53.10 → 111.44 tok/s, 230.58 GB/s)**:
+   * `INFT v2` FP16 weights + KV cache halved memory footprint (`2,294.9 MB` VRAM), while 128-bit `Half8` GEMV, fused `QKV`, fused `Gate+Up+SiLU`, warp-shuffle reductions, and coalesced GQA attention achieved **230.58 GB/s** effective DRAM bandwidth (**72% of T4 hardware peak**).
 
 ---
 
 ## Roadmap
 
 - [x] **Batched Prefill GEMM**: Matrix-parallel prompt processing ($M = N_{\text{tokens}}$) with fused online-softmax causal attention.
-- [x] **FP16 Mixed Precision & Tensor Cores**: FP16 weights/activations/KV cache with `cublasGemmEx` (`CUBLAS_COMPUTE_32F`) and vectorized FP16 GEMV decode kernels.
+- [x] **FP16 Mixed Precision & Tensor Cores**: FP16 weights/activations/KV cache with `cublasGemmEx` (`CUBLAS_COMPUTE_32F`) and 128-bit vectorized FP16 GEMV + fused decode kernels.
+- [ ] **Shared-Memory `x` Caching in GEMV**: Cache input activation vector in `__shared__` memory across multi-row warps to push decode bandwidth toward ~280 GB/s.
 - [ ] **Split-K / FlashDecoding**: Parallelize attention value reduction across sequence tiles for very long contexts.
 - [ ] **INT8 / INT4 Weight Quantization**: Weight-only quantized GEMV kernels (`dp4a` / packed INT4) to break past the FP16 memory bandwidth ceiling.
 - [ ] **PagedAttention & KV Paging**: Virtual memory paging for KV cache to support dynamic sequence lengths without maximum length pre-allocation.
