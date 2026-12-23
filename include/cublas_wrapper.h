@@ -2,6 +2,7 @@
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 
 #define CUBLAS_CHECK(err)                                                       \
     do {                                                                        \
@@ -24,6 +25,16 @@ public:
               int M, int N, int K,
               float alpha = 1.0f, float beta = 0.0f,
               bool trans_a = false, bool trans_b = false);
+
+    void gemm_fp16(const __half* A, const __half* B, __half* C,
+                   int M, int N, int K,
+                   float alpha = 1.0f, float beta = 0.0f,
+                   bool trans_a = false, bool trans_b = false);
+
+    void gemm_fp16_to_fp32(const __half* A, const __half* B, float* C,
+                           int M, int N, int K,
+                           float alpha = 1.0f, float beta = 0.0f,
+                           bool trans_a = false, bool trans_b = false);
 
     void batched_gemm(const float* A, const float* B, float* C,
                       int M, int N, int K, int batch_count,

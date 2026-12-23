@@ -7,9 +7,9 @@
 struct KVCache {
     std::vector<Tensor> k_cache;
     std::vector<Tensor> v_cache;
-    int current_seq_len;
-    int max_seq_len;
+    int current_seq_len = 0;
+    int max_seq_len = 0;
 
-    void allocate(const ModelConfig& config);
+    void allocate(const ModelConfig& config, DType dtype = DType::FP32);
     void reset();
 };

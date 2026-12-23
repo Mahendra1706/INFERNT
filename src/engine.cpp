@@ -37,15 +37,24 @@ void InferenceEngine::initialize(const ModelConfig& config,
     weights_ = std::move(weights);
     tokenizer_ = std::move(tokenizer);
 
+    compute_dtype_ = weights_.embedding.is_valid() ? weights_.embedding.dtype() : DType::FP32;
+    if (!weights_.layers.empty() && weights_.layers[0].q_proj.is_valid()) {
+        compute_dtype_ = weights_.layers[0].q_proj.dtype();
+    }
+
+    max_prefill_batch_ = std::min(config_.max_seq_len, 512);
+    if (max_prefill_batch_ < 1) max_prefill_batch_ = 1;
+
     cublas_ = std::make_unique<CublasWrapper>();
     architecture_ = std::make_unique<LlamaArchitecture>(*cublas_);
-    architecture_->allocate_activations(config_, 1);
+    architecture_->allocate_activations(config_, max_prefill_batch_, compute_dtype_);
 
-    kv_cache_.allocate(config_);
+    kv_cache_.allocate(config_, compute_dtype_);
 
-    input_embedding_ = Tensor::zeros({1, config_.hidden_size}, DType::FP32, Device::CUDA);
+    input_embedding_ = Tensor::zeros({max_prefill_batch_, config_.hidden_size}, compute_dtype_, Device::CUDA);
     logits_ = Tensor::zeros({1, config_.vocab_size}, DType::FP32, Device::CUDA);
     dev_out_token_ = Tensor::zeros({1}, DType::INT32, Device::CUDA);
+    dev_prompt_tokens_ = Tensor::zeros({max_prefill_batch_}, DType::INT32, Device::CUDA);
     host_logits_.resize(config_.vocab_size);
 
     is_loaded_ = true;
@@ -56,11 +65,49 @@ void InferenceEngine::run_forward(int token_id, int position) {
         throw std::runtime_error("Engine model is not loaded");
     }
 
-    launch_embedding_lookup(input_embedding_.data_as_float(),
-                            weights_.embedding.data_as_float(),
-                            token_id, config_.hidden_size);
+    if (compute_dtype_ == DType::FP16) {
+        launch_embedding_lookup_fp16(input_embedding_.data_as_half(),
+                                     weights_.embedding.data_as_half(),
+                                     token_id, config_.hidden_size);
+    } else {
+        launch_embedding_lookup(input_embedding_.data_as_float(),
+                                weights_.embedding.data_as_float(),
+                                token_id, config_.hidden_size);
+    }
 
     architecture_->forward(input_embedding_, weights_, kv_cache_, position, logits_);
+}
+
+void InferenceEngine::run_prefill(const std::vector<int>& prompt_tokens) {
+    if (!is_loaded_) {
+        throw std::runtime_error("Engine model is not loaded");
+    }
+
+    int total = static_cast<int>(prompt_tokens.size());
+    int offset = 0;
+    while (offset < total) {
+        int chunk = std::min(total - offset, max_prefill_batch_);
+        CUDA_CHECK(cudaMemcpy(dev_prompt_tokens_.data_as_int(),
+                              prompt_tokens.data() + offset,
+                              static_cast<size_t>(chunk) * sizeof(int),
+                              cudaMemcpyHostToDevice));
+
+        if (compute_dtype_ == DType::FP16) {
+            launch_embedding_lookup_batch_fp16(input_embedding_.data_as_half(),
+                                               weights_.embedding.data_as_half(),
+                                               dev_prompt_tokens_.data_as_int(),
+                                               chunk, config_.hidden_size);
+        } else {
+            launch_embedding_lookup_batch(input_embedding_.data_as_float(),
+                                          weights_.embedding.data_as_float(),
+                                          dev_prompt_tokens_.data_as_int(),
+                                          chunk, config_.hidden_size);
+        }
+
+        architecture_->forward_batch(input_embedding_, weights_, kv_cache_,
+                                     offset, chunk, logits_);
+        offset += chunk;
+    }
 }
 
 int InferenceEngine::forward_token(int token_id, int position) {
@@ -122,12 +169,14 @@ std::string InferenceEngine::generate(const std::string& prompt,
         prompt_tokens.push_back(tokenizer_.bos_id());
     }
 
+    if (config_.max_seq_len > 1 && static_cast<int>(prompt_tokens.size()) >= config_.max_seq_len) {
+        prompt_tokens.resize(config_.max_seq_len - 1);
+    }
+
     kv_cache_.reset();
 
     auto start_prefill = std::chrono::high_resolution_clock::now();
-    for (size_t pos = 0; pos < prompt_tokens.size(); pos++) {
-        run_forward(prompt_tokens[pos], static_cast<int>(pos));
-    }
+    run_prefill(prompt_tokens);
     CUDA_CHECK(cudaDeviceSynchronize());
     auto end_prefill = std::chrono::high_resolution_clock::now();
 

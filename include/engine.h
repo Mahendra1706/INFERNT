@@ -45,6 +45,7 @@ public:
                          GenerationStats* stats = nullptr);
 
     void run_forward(int token_id, int position);
+    void run_prefill(const std::vector<int>& prompt_tokens);
     int forward_token(int token_id, int position);
     int sample_next_token(float temperature = 0.0f);
 
@@ -60,9 +61,12 @@ private:
     std::unique_ptr<ModelArchitecture> architecture_;
     KVCache kv_cache_;
 
+    DType compute_dtype_ = DType::FP32;
+    int max_prefill_batch_ = 1;
     Tensor input_embedding_;
     Tensor logits_;
     Tensor dev_out_token_;
+    Tensor dev_prompt_tokens_;
     std::vector<float> host_logits_;
     bool is_loaded_;
 };
